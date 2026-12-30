@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, ubuntu-22.04]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Offline tests
+        run: python -m unittest discover -s tests -p 'test*.py'
+      - name: Syntax checks
+        run: python -m py_compile cu_mini.py fast_tools.py benchmarks/benchmark_local_model.py dsh-plugin/validate.py
+      - name: Diff hygiene
+        run: git diff --check

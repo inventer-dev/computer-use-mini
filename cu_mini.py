@@ -72,7 +72,21 @@ def tool(name: str, description: str, props: dict, required: list[str]) -> dict:
     }
 
 
+def _error_reply(message: str) -> dict:
+    return {"content": [{"type": "text", "text": f"ERROR: {message}"}],
+            "structuredContent": {"error": message}, "isError": True}
+
+
 WINDOW_ID = {"type": "integer", "description": "window_id de `windows` o `screen`"}
+COORDINATE_SPACE = {
+    "type": "object",
+    "properties": {
+        "width": {"type": "number", "description": "Ancho de la imagen de referencia"},
+        "height": {"type": "number", "description": "Alto de la imagen de referencia"},
+    },
+    "required": ["width", "height"],
+    "additionalProperties": False,
+}
 
 TOOLS = [
     tool(
@@ -107,6 +121,18 @@ TOOLS = [
                 "type": "boolean",
                 "description": "Incluir screenshot (default true; false ahorra tokens)",
             },
+            "screenshot_format": {
+                "type": "string", "enum": ["png", "jpeg"],
+                "description": "Formato de imagen (default png)",
+            },
+            "screenshot_quality": {
+                "type": "integer", "minimum": 1, "maximum": 95,
+                "description": "Calidad JPEG 1..95 (opcional)",
+            },
+            "max_image_dimension": {
+                "type": "integer", "minimum": 0,
+                "description": "Lado mayor máximo de la imagen; 0 = tamaño nativo",
+            },
         },
         ["window_id"],
     ),
@@ -116,12 +142,13 @@ TOOLS = [
         {
             "window_id": WINDOW_ID,
             "element": {"type": "string", "description": "Token '<snapshot_id>:N'"},
-            "x": {"type": "integer"},
-            "y": {"type": "integer"},
+            "x": {"type": "number"},
+            "y": {"type": "number"},
             "count": {"type": "integer", "description": "1 (default) o 2 para doble click"},
             "capture_id": {"type": "string",
                            "description": "ID de captura que devuelve `screen` (structuredContent.capture_id). "
                                           "Úsalo con x,y para clics por píxel."},
+            "coordinate_space": COORDINATE_SPACE,
             "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
             "button": {"type": "string", "enum": ["left", "right", "middle"]},
         },
@@ -174,7 +201,7 @@ TOOLS = [
     ),
     tool(
         "scroll_smooth",
-        "Scroll con fases de trackpad (gesto de dos dedos) dirigido al proceso. Mejor que `scroll` "
+        "Scroll con fases de trackpad (gesto de dos dedos) dirigido al proceso. Solo macOS. Mejor que `scroll` "
         "en apps normales. OJO: en iPhone Mirroring NO hace avanzar el feed vertical de TikTok/Reels "
         "— ahí solo funcionan los taps; el pager ignora scroll y arrastres sintéticos.",
         {
@@ -200,6 +227,7 @@ TOOLS = [
             "steps": {"type": "integer", "description": "Eventos intermedios (default 20)"},
             "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
             "button": {"type": "string", "enum": ["left", "right", "middle"]},
+            "coordinate_space": COORDINATE_SPACE,
         },
         ["window_id", "from_x", "from_y", "to_x", "to_y"],
     ),
@@ -232,13 +260,13 @@ TOOLS = [
     ),
     tool(
         "displays",
-        "Lista los monitores activos con sus límites, escala y cuál es el principal.",
+        "Lista los monitores activos con sus límites, escala y cuál es el principal. Solo macOS.",
         {},
         [],
     ),
     tool(
         "screenshot",
-        "Captura una pantalla completa a un PNG (por defecto la principal). Devuelve ruta y tamaño. "
+        "Captura una pantalla completa a un PNG (por defecto la principal). Solo macOS. Devuelve ruta y tamaño. "
         "Usa `display` para elegir monitor.",
         {
             "display": {"type": "integer", "description": "Índice de pantalla (1 = principal)."},
@@ -262,13 +290,16 @@ fast_tools.register(tool, WINDOW_ID, TOOLS)
 # nombre publico -> (tool del driver, campos permitidos)
 ROUTES = {
     "windows": ("list_windows", {"app", "all_spaces"}),
-    "screen": ("get_window_state", {"window_id", "since", "max_elements", "image"}),
-    "click": ("click", {"window_id", "element", "x", "y", "count", "capture_id", "delivery_mode", "button"}),
+    "screen": ("get_window_state", {"window_id", "since", "max_elements", "image",
+                                      "screenshot_format", "screenshot_quality",
+                                      "max_image_dimension"}),
+    "click": ("click", {"window_id", "element", "x", "y", "count", "capture_id",
+                          "coordinate_space", "delivery_mode", "button"}),
     "type": ("type_text", {"window_id", "text", "element"}),
     "key": ("press_key", {"window_id", "key", "modifiers"}),
     "scroll": ("scroll", {"window_id", "direction", "amount"}),
     "drag": ("drag", {"window_id", "from_x", "from_y", "to_x", "to_y", "duration_ms",
-                      "steps", "delivery_mode", "button", "modifier"}),
+                      "steps", "delivery_mode", "button", "modifier", "coordinate_space"}),
     "open_app": ("launch_app", {"name"}),
     "front": ("bring_to_front", {"window_id", "session"}),
 }
@@ -498,6 +529,10 @@ def _driver_error_message(value, fallback: str = "Driver error") -> str:
             message = _driver_error_message(nested, "")
             if message:
                 return message
+    if value.get("detail"):
+        return str(value["detail"])
+    if value.get("message"):
+        return str(value["message"])
     if value.get("text"):
         return str(value["text"])
     return fallback
@@ -820,6 +855,17 @@ def _click_text_click_error(reply) -> dict:
                               "message": "el driver no confirmó el clic"}, True)
 
 
+def _read_click_state(pid: int, window_id: int, include_screenshot: bool) -> dict:
+    """Read a complete state, retrying once with full output if truncated."""
+    args = {"pid": pid, "window_id": window_id,
+            "include_screenshot": include_screenshot, "tree_format": "markdown"}
+    state = cua_call("get_window_state", args)
+    if not _has_driver_error(state) and state.get("truncated"):
+        args.update({"max_elements": 10000, "full_output": True})
+        state = cua_call("get_window_state", args)
+    return state
+
+
 def _click_text(args: dict) -> dict:
     """Resolve an exact visible label and click only a single fresh target."""
     args = args or {}
@@ -837,9 +883,7 @@ def _click_text(args: dict) -> dict:
         return _click_text_reply({"status": "error", "message": "ventana no encontrada"}, True)
 
     try:
-        state = cua_call("get_window_state", {"pid": pid, "window_id": window_id,
-                                               "include_screenshot": False,
-                                               "tree_format": "markdown"})
+        state = _read_click_state(pid, window_id, False)
     except Exception:  # noqa: BLE001
         return _click_text_reply({"status": "error", "message": "no se pudo leer accesibilidad"}, True)
     read_error = _click_text_read_error(state, "no se pudo leer accesibilidad")
@@ -869,9 +913,7 @@ def _click_text(args: dict) -> dict:
                                   "message": "OCR local solo esta disponible en macOS"}, True)
 
     try:
-        fresh = cua_call("get_window_state", {"pid": pid, "window_id": window_id,
-                                               "include_screenshot": True,
-                                               "tree_format": "markdown"})
+        fresh = _read_click_state(pid, window_id, True)
     except Exception:  # noqa: BLE001
         return _click_text_reply({"status": "error", "message": "no se pudo capturar la ventana"}, True)
     read_error = _click_text_read_error(fresh, "no se pudo capturar la ventana")
@@ -983,6 +1025,12 @@ def as_content(public: str, result: dict) -> dict:
         structured["result"] = {k: v for k, v in result.items()
                                 if k != "screenshot_png_b64" and
                                 (not isinstance(v, str) or len(v) < 4000)}
+    if public == "screen":
+        for key in ("coordinate_space", "screenshot_width", "screenshot_height",
+                    "screenshot_original_width", "screenshot_original_height",
+                    "frame_scale", "screenshot_scale"):
+            if key in result:
+                structured[key] = result[key]
     return {"content": blocks, "structuredContent": structured}
 
 
@@ -1057,9 +1105,83 @@ def smooth_scroll(pid, dy, dx=0, steps=14, ms=12):
     post(make(0, 0, momentum=M_END))
 
 
+_NATIVE_BATCH_TOOLS = {"click": "click", "type": "type_text",
+                       "key": "press_key", "scroll": "scroll"}
+
+
+def _unsupported_driver_error(value) -> bool:
+    if isinstance(value, dict):
+        parts = [value.get(k) for k in ("code", "detail", "message", "text", "error", "refusal")]
+    else:
+        parts = [value]
+    text = " ".join(str(part) for part in parts if part is not None).lower()
+    return any(marker in text for marker in (
+        "unknown tool", "tool not found", "unknown method", "method not found", "not supported"))
+
+
+def _native_batch_failure(result, expected: int):
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        return _driver_error_message(result, "native batch was not confirmed")
+    if "executed" in result and result["executed"] != expected:
+        return "native batch did not complete every step"
+    steps = result.get("steps")
+    if not isinstance(steps, list) or len(steps) != expected:
+        return "native batch returned incomplete step results"
+    for step in steps:
+        if not isinstance(step, dict):
+            return "native batch returned an invalid step result"
+        if step.get("ok") is not True:
+            return step.get("message") or "native batch step was not confirmed"
+        message = str(step.get("message") or "")
+        if "not verified" in message.lower() or "unverifiable" in message.lower():
+            return "native batch included an unconfirmed action"
+        if "effect" in step and step["effect"] != "confirmed":
+            return "native batch included an unconfirmed action"
+    return None
+
+
+def _execute_native_batch(args: dict) -> dict:
+    window_id = args.get("window_id")
+    steps = args.get("steps")
+    if not isinstance(steps, list) or not 1 <= len(steps) <= fast_tools.BATCH_MAX:
+        return fast_tools._err("expected 1..12 steps")
+    catalog = {t["name"]: t["inputSchema"] for t in TOOLS}
+    for i, step in enumerate(steps):
+        if not fast_tools.valid_step(step, catalog):
+            return fast_tools._out({"error": "invalid step", "index": i, "completed": 0}, True)
+        if step["name"] not in _NATIVE_BATCH_TOOLS:
+            # These public helpers need polling/OCR and must use the safe local executor.
+            return fast_tools.execute_batch(window_id, steps, call_tool, TOOLS)
+    pid = resolve_pid(window_id)
+    if pid is None:
+        return _error_reply(f"no encuentro pid para window_id {window_id}")
+    driver_steps = []
+    for step in steps:
+        step_args = dict(step["arguments"])
+        if "element" in step_args:
+            step_args["element_token"] = step_args.pop("element")
+        driver_steps.append({"tool": _NATIVE_BATCH_TOOLS[step["name"]], "args": step_args})
+    payload = {"pid": pid, "window_id": window_id, "steps": driver_steps, "observe": {}}
+    try:
+        result = cua_call("run_steps", payload)
+    except Exception as exc:  # noqa: BLE001
+        if _unsupported_driver_error(exc):
+            return fast_tools.execute_batch(window_id, steps, call_tool, TOOLS)
+        return _error_reply(str(exc))
+    if (isinstance(result, dict) and not result.get("executed")
+            and _unsupported_driver_error(result)):
+        return fast_tools.execute_batch(window_id, steps, call_tool, TOOLS)
+    failure = _native_batch_failure(result, len(steps))
+    if failure:
+        return _error_reply(failure)
+    return fast_tools._out({"completed": len(steps), "native": True,
+                            "executed": result.get("executed", len(steps))})
+
+
 def call_tool(name: str, args: dict) -> dict:
     if name in fast_tools.FAST_NAMES:
-        return fast_tools.dispatch(name, args, call_tool, TOOLS)
+        return fast_tools.dispatch(name, args, call_tool, TOOLS,
+                                   native_call=_execute_native_batch)
     if name == "click_text":
         return _click_text(args or {})
 
@@ -1162,11 +1284,16 @@ def call_tool(name: str, args: dict) -> dict:
             frm, to = (cx + span / 2, h * 0.62), (cx - span / 2, h * 0.62)
         else:
             frm, to = (cx - span / 2, h * 0.62), (cx + span / 2, h * 0.62)
-        res = cua_call("drag", {"pid": pid, "window_id": wid,
-                                "from_x": frm[0], "from_y": frm[1],
-                                "to_x": to[0], "to_y": to[1],
-                                "duration_ms": dur, "steps": max(4, dur // 20),
-                                "delivery_mode": dm})
+        drag_args = {"pid": pid, "window_id": wid,
+                     "from_x": frm[0], "from_y": frm[1],
+                     "to_x": to[0], "to_y": to[1],
+                     "duration_ms": dur, "steps": max(4, dur // 20),
+                     "delivery_mode": dm}
+        if state.get("capture_id"):
+            drag_args["capture_id"] = state["capture_id"]
+        if state.get("coordinate_space"):
+            drag_args["coordinate_space"] = state["coordinate_space"]
+        res = cua_call("drag", drag_args)
         out = as_content(name, res)
         out.setdefault("structuredContent", {})["gesture"] = {
             "from": [round(frm[0], 1), round(frm[1], 1)],
@@ -1205,6 +1332,15 @@ def call_tool(name: str, args: dict) -> dict:
     payload = {k: v for k, v in (args or {}).items() if k in allowed}
 
     if name == "screen":
+        image_format = payload.get("screenshot_format")
+        if image_format is not None and image_format not in ("png", "jpeg"):
+            return _error_reply("screenshot_format debe ser png o jpeg")
+        quality = payload.get("screenshot_quality")
+        if quality is not None and (type(quality) is not int or not 1 <= quality <= 95):
+            return _error_reply("screenshot_quality debe ser un entero 1..95")
+        max_dimension = payload.get("max_image_dimension")
+        if max_dimension is not None and (type(max_dimension) is not int or max_dimension < 0):
+            return _error_reply("max_image_dimension debe ser un entero >= 0")
         payload.setdefault("max_elements", 120)
         include = payload.pop("image", True)
         payload["include_screenshot"] = bool(include)
@@ -1255,6 +1391,21 @@ def call_tool(name: str, args: dict) -> dict:
     return as_content(name, result)
 
 
+def _ensure_structured_error(reply):
+    if (not isinstance(reply, dict) or not reply.get("isError")
+            or isinstance(reply.get("structuredContent"), dict)):
+        return reply
+    message = "Driver error"
+    for block in reply.get("content") or []:
+        if (isinstance(block, dict) and block.get("type") == "text"
+                and block.get("text")):
+            message = block["text"]
+            break
+    out = dict(reply)
+    out["structuredContent"] = {"error": message}
+    return out
+
+
 def handle(msg: dict) -> dict | None:
     method = msg.get("method")
     mid = msg.get("id")
@@ -1281,7 +1432,8 @@ def handle(msg: dict) -> dict | None:
         return {
             "jsonrpc": "2.0",
             "id": mid,
-            "result": call_tool(params.get("name", ""), params.get("arguments") or {}),
+            "result": _ensure_structured_error(
+                call_tool(params.get("name", ""), params.get("arguments") or {})),
         }
     if method == "ping":
         return {"jsonrpc": "2.0", "id": mid, "result": {}}

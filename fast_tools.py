@@ -80,7 +80,9 @@ def register(tool, window_id, tools):
                         "items": {"type": "object",
                                   "properties": {"name": {"type": "string", "enum": sorted(ALLOWED)},
                                                  "arguments": {"type": "object"}},
-                                  "required": ["name", "arguments"]}}),
+                                  "required": ["name", "arguments"]}},
+                 native={"type": "boolean",
+                         "description": "Usar run_steps del driver cuando esté disponible (default false)"}),
             [WINDOW_KEY, "steps"],
         ),
     ])
@@ -99,7 +101,7 @@ def _err(message):
     return _out({"error": message}, True)
 
 
-def dispatch(name, args, call_tool, tools):
+def dispatch(name, args, call_tool, tools, native_call=None):
     if not isinstance(args, dict) or type(args.get("window_id")) is not int:
         return _err("integer window_id required")
     if name == "screen_fast":
@@ -113,6 +115,12 @@ def dispatch(name, args, call_tool, tools):
                         args.get("timeout_ms"),
                         call_tool)
     if name == "execute_batch":
+        if "native" in args and type(args["native"]) is not bool:
+            return _err("native must be boolean")
+        if args.get("native"):
+            if native_call is None:
+                return _err("native executor unavailable")
+            return native_call(args)
         return execute_batch(args.get(WINDOW_KEY),
                              args.get("steps"),
                              call_tool,
@@ -200,10 +208,12 @@ def valid_step(step, catalog):
         return False
     if set(schema["required"]) - {"window_id"} - args.keys():
         return False
-    types = {"integer": int, "boolean": bool, "string": str, "array": list}
+    types = {"integer": (int,), "number": (int, float), "boolean": (bool,),
+             "string": (str,), "array": (list,), "object": (dict,)}
     for key, value in args.items():
         spec = props[key]
-        if type(value) is not types.get(spec["type"]):
+        expected = types.get(spec["type"])
+        if expected is None or type(value) not in expected:
             return False
         if "enum" in spec and value not in spec["enum"]:
             return False

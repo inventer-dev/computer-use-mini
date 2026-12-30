@@ -23,7 +23,18 @@ Este bundle conecta el servidor MCP local de `computer-use-mini` con DeepSeek Ha
 ## Requisitos
 
 - Python 3.10 o posterior.
+- macOS para la experiencia completa; en Linux el bundle sólo cubre el subconjunto básico de CuaDriver.
 - CuaDriver 0.88 o posterior, instalado con permisos de Accesibilidad y Grabación de pantalla.
 - El daemon de `computer-use-mini` debe seguir activo mientras uses sus herramientas.
 
 Las llamadas usan `CU_SOCKET` si está exportado; si no, `cu_mini.py` aplica su socket predeterminado por plataforma. El bundle no fija rutas de Python, repositorio, driver o socket.
+
+## Validación
+
+Desde la raíz del repositorio, ejecuta:
+
+```bash
+python3 dsh-plugin/validate.py
+```
+
+El validador no cambia la configuración: comprueba el checkout, Python 3.10+, CuaDriver 0.88+ y un `CU_SOCKET` personalizado válido.

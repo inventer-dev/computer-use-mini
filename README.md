@@ -9,7 +9,7 @@ Cliente MCP ──stdio──> cu_mini.py ──> CuaDriver ──> escritorio
 
 ## Requisitos
 
-- macOS o Linux de escritorio y Python 3.10 o posterior.
+- macOS para la experiencia completa y Python 3.10 o posterior. En Linux solo está soportado el subconjunto básico de CuaDriver; consulta las limitaciones.
 - [Cua Driver](https://cua.ai/docs/cua-driver/quickstart) **0.88 o posterior**, instalado por separado. Es un requisito mínimo: el puente usa `mcp --legacy-mcp`, `dump-docs --type mcp` y MCP `2025-06-18`; las versiones anteriores no son compatibles.
 - En macOS, permisos de **Accesibilidad** y **Grabación de pantalla** para CuaDriver en Ajustes del Sistema.
 
@@ -68,17 +68,17 @@ El servidor publica dieciocho herramientas en `tools/list`. Ninguna acepta propi
 | Herramienta | Parámetros | Función |
 |---|---|---|
 | `windows` | `{app?, all_spaces?}` | Lista ventanas con `window_id`, proceso, app, título, pantalla y orden visual. |
-| `screen` | `{window_id, since?, max_elements?, image?}` | Devuelve el árbol de accesibilidad y, por defecto, una captura. |
+| `screen` | `{window_id, since?, max_elements?, image?, screenshot_format?, screenshot_quality?, max_image_dimension?}` | Devuelve el árbol y una captura PNG/JPEG configurable. |
 | `screen_fast` | `{window_id, since?, max_elements?}` | Lee accesibilidad sin imagen, con un máximo de 6000 caracteres de árbol. |
 | `wait_for` | `{window_id, text, timeout_ms?}` | Busca una subcadena literal en el árbol de accesibilidad. |
-| `execute_batch` | `{window_id, steps}` | Valida y ejecuta de 1 a 12 pasos en una ventana. |
-| `click` | `{window_id, element? \| x?, y?, count?, capture_id?, delivery_mode?, button?}` | Hace clic en un token del árbol o en coordenadas de una captura. |
+| `execute_batch` | `{window_id, steps, native?}` | Valida y ejecuta de 1 a 12 pasos; `native: true` usa `run_steps` cuando está disponible. |
+| `click` | `{window_id, element? \| x?, y?, count?, capture_id?, coordinate_space?, delivery_mode?, button?}` | Hace clic en un token del árbol o en coordenadas de una captura. |
 | `click_text` | `{window_id, text, case_sensitive?}` | Hace clic solo si encuentra una etiqueta exacta y única en accesibilidad u OCR local. |
 | `type` | `{window_id, text, element?}` | Escribe texto en el campo enfocado o en un elemento. |
 | `key` | `{window_id, key, modifiers?}` | Pulsa una tecla o combinación. |
 | `scroll` | `{window_id, direction, amount?}` | Desplaza la ventana. |
 | `scroll_smooth` | `{window_id, direction, amount?, steps?}` | Desplaza con fases de trackpad dirigido al proceso. |
-| `drag` | `{window_id, from_x, from_y, to_x, to_y, duration_ms?, steps?, delivery_mode?, button?}` | Arrastra entre dos puntos de la ventana. |
+| `drag` | `{window_id, from_x, from_y, to_x, to_y, duration_ms?, steps?, delivery_mode?, button?, coordinate_space?}` | Arrastra entre dos puntos de la ventana. |
 | `swipe` | `{window_id, direction, duration_ms?, distance?, delivery_mode?}` | Ejecuta un swipe centrado, pensado para feeds. |
 | `open_app` | `{name}` | Abre o activa una app por nombre. |
 | `front` | `{window_id}` | Trae una ventana al frente. |
@@ -86,9 +86,9 @@ El servidor publica dieciocho herramientas en `tools/list`. Ninguna acepta propi
 | `screenshot` | `{display?, path?, window_id?}` | Guarda una captura de una pantalla o ventana como PNG. |
 | `guide` | `{topic?}` | Lee la documentación del driver instalado (`overview`, `drag`, `browser`, `permissions`, `batching`, `menus`). |
 
-`screen` devuelve un `snapshot_id`; usa el identificador de una fila como `element: "s00000003:7"` en acciones posteriores. Incluye una imagen por defecto. Pasa `image: false` para omitirla y reducir el contenido enviado al modelo. `since: "latest"` solicita solo los cambios desde la observación más reciente. El puente resuelve el PID requerido por CuaDriver a partir de `window_id`.
+`screen` devuelve un `snapshot_id`; usa el identificador de una fila como `element: "s00000003:7"` en acciones posteriores. Incluye una imagen por defecto. Pasa `image: false` para omitirla y reducir el contenido enviado al modelo. `screenshot_format` admite `png` o `jpeg`, `screenshot_quality` admite valores JPEG de 1 a 95 y `max_image_dimension` limita el lado mayor (`0` conserva el tamaño nativo). Cuando el driver no devuelve `capture_id` por una imagen redimensionada, `structuredContent` incluye `coordinate_space` y las dimensiones para que `click` y `drag` escalen correctamente los píxeles. `since: "latest"` solicita solo los cambios desde la observación más reciente. El puente resuelve el PID requerido por CuaDriver a partir de `window_id`.
 
-`click_text` compara la etiqueta completa después de normalizar espacios. Si encuentra varias coincidencias en accesibilidad o en la imagen, o ninguna, no hace clic. En macOS usa OCR local de Apple Vision cuando la accesibilidad no encuentra la etiqueta. El OCR requiere el compilador Swift del sistema y no añade dependencias de Python. En Linux se limita a accesibilidad. Los clics siguen pasando por CuaDriver y su modo de permisos habitual. Si el árbol está truncado o el driver no confirma el clic, `click_text` devuelve error y no continúa con OCR ni con pasos del lote.
+`click_text` compara la etiqueta completa después de normalizar espacios. Si encuentra varias coincidencias en accesibilidad o en la imagen, o ninguna, no hace clic. En macOS usa OCR local de Apple Vision cuando la accesibilidad no encuentra la etiqueta. El OCR requiere el compilador Swift del sistema y no añade dependencias de Python. En Linux se limita a accesibilidad. Si el primer árbol está truncado, reintenta una lectura completa; si aún así está truncado o el driver no confirma el clic, devuelve error y no continúa con OCR ni con pasos del lote.
 
 ## Ruta rápida para modelos locales
 
@@ -106,7 +106,7 @@ Con el campo de edición enfocado, llama a `execute_batch` con estos argumentos 
 }
 ```
 
-Cada paso admite `click`, `click_text`, `type`, `key`, `scroll` o `wait_for` con los argumentos habituales salvo `window_id`, que se hereda del lote. El primer fallo detiene el lote. `index` empieza en cero y `completed` cuenta los pasos completados. Los efectos previos permanecen. Verifica el estado antes de reintentar.
+Cada paso admite `click`, `click_text`, `type`, `key`, `scroll` o `wait_for` con los argumentos habituales salvo `window_id`, que se hereda del lote. El primer fallo detiene el lote. `index` empieza en cero y `completed` cuenta los pasos completados. Los efectos previos permanecen. Verifica el estado antes de reintentar. Con `native: true`, los pasos `click`, `type`, `key` y `scroll` se envían a `run_steps`; `click_text` y `wait_for` usan el executor local. Si el driver no conoce `run_steps`, se hace fallback al executor local sólo cuando la llamada falla antes de ejecutar acciones; un fallo durante la ejecución no se reintenta para evitar duplicados.
 
 `wait_for` consulta inmediatamente y espera hasta 50 ms entre lecturas. El presupuesto por defecto es 2000 ms y el máximo 10000 ms. Cero solicita una sola lectura. Una llamada al driver en curso puede exceder el presupuesto. La búsqueda distingue mayúsculas y se limita al árbol devuelto por `screen`. Elige texto distintivo porque también puede coincidir con metadatos o contenido previo.
 
@@ -165,11 +165,14 @@ python3 tests/screen_test.py <window_id>
 Las comprobaciones unitarias locales no requieren acceso al escritorio:
 
 ```bash
-python3 tests/test_local_features.py
+python3 -m unittest discover -s tests -p 'test*.py'
 ```
+
+La CI ejecuta estas pruebas offline en macOS y Ubuntu con Python 3.10–3.13.
 
 ## Limitaciones
 
+- macOS es la plataforma con soporte completo. En Linux, `displays`, `screenshot`, `scroll_smooth` y el OCR local no están disponibles; `windows` puede devolver `display: 0`.
 - En algunas apps Electron o virtualizadas, el árbol de accesibilidad puede ser incompleto; usa coordenadas sobre la captura.
-- Las capturas se envían como imagen base64 y pueden ocupar más de un megabyte. Usa `image: false` para omitirlas.
+- Las capturas se envían como imagen base64 y pueden ocupar más de un megabyte. Usa `image: false`, JPEG o `max_image_dimension` para reducirlas.
 - `click_text` solo actúa con una coincidencia exacta y única. El OCR requiere macOS y un compilador Swift disponible.

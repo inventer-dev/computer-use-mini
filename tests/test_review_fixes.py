@@ -239,44 +239,49 @@ class PortabilityAndCompatibilityDocumentationTests(unittest.TestCase):
 
 
 class SecondReviewSafetyTests(unittest.TestCase):
-    def test_truncated_single_match_never_clicks_or_ocr(self):
-        state = {"snapshot_id": "s1234abcd",
-                 "tree_markdown": '[3] AXButton "Save"', "truncated": True}
+    def test_truncated_single_match_rereads_and_clicks(self):
+        truncated = {"snapshot_id": "s1234abcd",
+                     "tree_markdown": '[3] AXButton "Save"', "truncated": True}
+        complete = {"snapshot_id": "s1234abcd",
+                    "tree_markdown": '[3] AXButton "Save"', "truncated": False}
+        confirmed = {"content": [{"type": "text", "text": "ok"}],
+                     "structuredContent": {"result": {"effect": "confirmed"}}}
         with patch.object(cu_mini, "resolve_pid", return_value=42):
-            with patch.object(cu_mini, "cua_call", return_value=state) as driver:
-                with patch.object(cu_mini, "call_tool") as click:
+            with patch.object(cu_mini, "cua_call", side_effect=[truncated, complete]) as driver:
+                with patch.object(cu_mini, "call_tool", return_value=confirmed) as click:
                     with patch.object(cu_mini, "local_vision_ocr") as ocr:
                         result = cu_mini._click_text({"window_id": 12, "text": "Save"})
-        self.assertTrue(result["isError"])
-        self.assertEqual(result["structuredContent"]["status"], "error")
-        self.assertEqual(driver.call_count, 1)
-        click.assert_not_called()
+        self.assertFalse(result.get("isError"))
+        self.assertEqual(result["structuredContent"]["status"], "clicked")
+        self.assertEqual(driver.call_count, 2)
+        click.assert_called_once()
         ocr.assert_not_called()
 
-    def test_truncated_zero_match_never_falls_through_to_ocr(self):
+    def test_truncated_after_reread_never_falls_through_to_ocr(self):
         state = {"snapshot_id": "s1234abcd", "tree_markdown": "", "truncated": True}
         with patch.object(cu_mini.sys, "platform", "darwin"):
             with patch.object(cu_mini, "resolve_pid", return_value=42):
-                with patch.object(cu_mini, "cua_call", return_value=state) as driver:
+                with patch.object(cu_mini, "cua_call", side_effect=[state, state]) as driver:
                     with patch.object(cu_mini, "local_vision_ocr") as ocr:
                         with patch.object(cu_mini, "call_tool") as click:
                             result = cu_mini._click_text({"window_id": 12, "text": "Save"})
         self.assertTrue(result["isError"])
-        self.assertEqual(driver.call_count, 1)
+        self.assertEqual(driver.call_count, 2)
         ocr.assert_not_called()
         click.assert_not_called()
 
-    def test_truncated_fresh_capture_never_ocr(self):
+    def test_truncated_fresh_capture_never_ocr_after_reread(self):
         access = {"snapshot_id": "s1234abcd", "tree_markdown": ""}
         fresh = {"snapshot_id": "s1234abcd", "tree_markdown": "", "truncated": True,
                  "capture_id": "capture", "screenshot_png_b64": "image"}
         with patch.object(cu_mini.sys, "platform", "darwin"):
             with patch.object(cu_mini, "resolve_pid", return_value=42):
-                with patch.object(cu_mini, "cua_call", side_effect=[access, fresh]):
+                with patch.object(cu_mini, "cua_call", side_effect=[access, fresh, fresh]) as driver:
                     with patch.object(cu_mini, "local_vision_ocr") as ocr:
                         with patch.object(cu_mini, "call_tool") as click:
                             result = cu_mini._click_text({"window_id": 12, "text": "Save"})
         self.assertTrue(result["isError"])
+        self.assertEqual(driver.call_count, 3)
         ocr.assert_not_called()
         click.assert_not_called()
 

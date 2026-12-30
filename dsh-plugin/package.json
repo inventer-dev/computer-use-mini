@@ -5,6 +5,6 @@
   "type": "module",
   "description": "Connects computer-use-mini as a local stdio MCP server for desktop automation.",
   "exports": { "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "files": ["cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "validate.py"],
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }
