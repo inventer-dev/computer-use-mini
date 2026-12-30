@@ -1,0 +1,12 @@
+- insert:
+    - id: computer-use-mini-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: computer_use_mini
+        transport: stdio
+        command: !!js 'process.env.PYTHON || "python3"'
+        args:
+          - !!js '(process.env.COMPUTER_USE_MINI_ROOT || process.cwd()) + "/cu_mini.py"'
+        startupTimeoutMs: 30000
+        toolCallTimeoutMs: 120000
+        failOnStartupError: true

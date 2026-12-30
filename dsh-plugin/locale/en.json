@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Computer-use-mini desktop bridge",
+    "description": "Connects the local computer-use-mini stdio MCP server to DSH. Adds 18 desktop tools under mcp__computer_use_mini__*, including windows, screen_fast, screen, execute_batch, click, click_text, type, key, scroll, scroll_smooth, drag, swipe, open_app, front, displays, screenshot, guide and wait_for. Requires the project daemon started with ./start-daemon.sh and CuaDriver installed with Accessibility and Screen Recording permissions. Calls go to the local CuaDriver daemon; disabling this bundle removes its tools."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Puente de escritorio computer-use-mini",
+    "description": "Conecta el servidor MCP local de computer-use-mini (cu_mini.py) a DSH. Añade 18 herramientas de escritorio bajo mcp__computer_use_mini__*, como windows, screen_fast, screen, execute_batch, click, click_text, type, key, scroll, scroll_smooth, drag, swipe, open_app, front, displays, screenshot, guide y wait_for. Requiere el daemon del proyecto iniciado con ./start-daemon.sh y CuaDriver instalado con permisos de Accesibilidad y Grabación de pantalla. Las llamadas van al daemon local de CuaDriver; desactivar este bundle retira sus herramientas."
+  }
+}

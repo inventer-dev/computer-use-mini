@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """computer-use-mini — puente MCP flaco sobre CuaDriver.
 
-Expone 8 herramientas en vez de las 61 de `cua-driver mcp`, con esquemas
-simples, y reenvía al daemon por `cua-driver call --socket`.
+Expone dieciocho herramientas MCP con esquemas simples y reenvía las acciones
+al daemon CuaDriver.
 
 Protocolo: MCP sobre stdio, JSON-RPC 2.0, un mensaje JSON por línea.
 """
 from __future__ import annotations
 
 import json
+import base64
 import os
 import re
 import select
@@ -17,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import fast_tools
 
 
 def find_driver() -> str:
@@ -53,6 +56,7 @@ SERVER_INFO = {"name": "computer-use-mini", "version": "0.1.0"}
 PROTOCOL_FALLBACK = "2025-06-18"
 
 TOKEN_RE = re.compile(r"^s[0-9a-f]{8}:\d+$")
+SNAPSHOT_RE = re.compile(r"^s[0-9a-f]{8}$")
 
 
 def tool(name: str, description: str, props: dict, required: list[str]) -> dict:
@@ -122,6 +126,17 @@ TOOLS = [
             "button": {"type": "string", "enum": ["left", "right", "middle"]},
         },
         ["window_id"],
+    ),
+    tool(
+        "click_text",
+        "Hace clic solo si encuentra una etiqueta visible exacta y unica. Busca primero en "
+        "accesibilidad y, en macOS, usa OCR local de Apple Vision si hace falta.",
+        {
+            "window_id": WINDOW_ID,
+            "text": {"type": "string", "description": "Etiqueta visible exacta que se debe pulsar."},
+            "case_sensitive": {"type": "boolean", "description": "Distingue mayusculas y minusculas (default false)."},
+        },
+        ["window_id", "text"],
     ),
     tool(
         "type",
@@ -242,6 +257,8 @@ TOOLS = [
     ),
 ]
 
+fast_tools.register(tool, WINDOW_ID, TOOLS)
+
 # nombre publico -> (tool del driver, campos permitidos)
 ROUTES = {
     "windows": ("list_windows", {"app", "all_spaces"}),
@@ -254,8 +271,93 @@ ROUTES = {
                       "steps", "delivery_mode", "button", "modifier"}),
     "open_app": ("launch_app", {"name"}),
     "front": ("bring_to_front", {"window_id", "session"}),
-    "guide": ("get_guide", {"topic"}),
 }
+
+# La guía se lee del propio binario instalado (`dump-docs`): CuaDriver 0.88
+# ya no publica la herramienta MCP `get_guide`, pero sí documenta su catálogo.
+GUIDE_TOPICS = {
+    "overview": (
+        ["list_windows", "get_window_state", "click", "type_text", "press_key", "run_steps"],
+        "Empieza con `windows` para obtener window_id y usa `screen_fast` sin imagen. "
+        "Las acciones se dirigen en segundo plano por defecto; si una app no responde, "
+        "prueba `delivery_mode: foreground`. Los tokens de elemento caducan con cada nueva lectura.",
+    ),
+    "drag": (
+        ["drag", "scroll", "hover"],
+        "El arrastre usa coordenadas de la captura de la ventana; scroll y hover se dirigen "
+        "al proceso, con soporte para scroll suave mediante `scroll_smooth`.",
+    ),
+    "browser": (
+        ["get_browser_state", "browser_prepare", "browser_cdp"],
+        "Prepara el navegador, vincula una pestaña concreta y envía comandos CDP "
+        "filtrados por la política del driver.",
+    ),
+    "permissions": (
+        ["check_permissions", "health_report"],
+        "En macOS, Accesibilidad y Grabación de pantalla deben estar concedidas para "
+        "CuaDriver; `check_permissions` informa del estado TCC y de Secure Event Input.",
+    ),
+    "batching": (
+        ["run_steps"],
+        "Ejecuta hasta 64 acciones conocidas en orden dentro de un presupuesto de 60 s; "
+        "la interfaz del puente limita `execute_batch` a 12 pasos.",
+    ),
+    "menus": (
+        ["invoke_menu", "launch_app", "list_apps"],
+        "`invoke_menu` resuelve un menú nativo por ruta y `launch_app` no trae la app al frente.",
+    ),
+}
+_GUIDE_CACHE = {"t": 0.0, "v": None}
+
+
+def _valid_guide_docs(docs) -> bool:
+    return (isinstance(docs, dict) and isinstance(docs.get("tools"), list)
+            and all(isinstance(t, dict) and isinstance(t.get("name"), str)
+                    for t in docs["tools"]))
+
+
+def _guide_error(message: str) -> dict:
+    return {"content": [{"type": "text", "text": f"ERROR: {message}"}],
+            "structuredContent": {"error": message}, "isError": True}
+
+
+def _invalid_guide_docs() -> dict:
+    return _guide_error(
+        "documentación inválida del driver: se esperaba un objeto con tools[]")
+
+
+def _guide(args: dict) -> dict:
+    """Documentación del driver instalado; los temas son los de GUIDE_TOPICS."""
+    topic = str((args or {}).get("topic") or "overview").strip().lower()
+    if topic not in GUIDE_TOPICS:
+        return _guide_error("tema desconocido %s; usa: %s" %
+                            (topic, ", ".join(GUIDE_TOPICS)))
+    now = time.time()
+    docs = _GUIDE_CACHE["v"]
+    if docs is None or now - _GUIDE_CACHE["t"] >= 60:
+        try:
+            proc = subprocess.run([CUA, "dump-docs", "--type", "mcp"],
+                                  capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return _guide_error("no pude leer la documentación del driver: %s" % exc)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return _guide_error(
+                "no pude leer la documentación del driver: %s" %
+                (proc.stderr or "").strip()[:300])
+        try:
+            docs = json.loads(proc.stdout)
+        except ValueError as exc:
+            return _guide_error("documentación inválida del driver: %s" % exc)
+        if not _valid_guide_docs(docs):
+            return _invalid_guide_docs()
+        _GUIDE_CACHE.update({"t": now, "v": docs})
+    if not _valid_guide_docs(docs):
+        return _invalid_guide_docs()
+    names, note = GUIDE_TOPICS[topic]
+    tools = [t for t in docs["tools"] if t["name"] in names]
+    info = {"topic": topic, "version": docs.get("version"), "note": note, "tools": tools}
+    return {"content": [{"type": "text", "text": json.dumps(info, ensure_ascii=False)}],
+            "structuredContent": info}
 
 _JXA_SCREENS = """
 ObjC.import("AppKit");
@@ -307,7 +409,10 @@ class _DriverSession:
     """Sesión MCP persistente contra `cua-driver mcp`."""
 
     def __init__(self):
-        cmd = [CUA, "mcp"]
+        # CuaDriver 0.88's default MCP exposes only apps/computer/browser.
+        # The bridge calls the individual tools and needs their persistent
+        # snapshot/capture session, so explicitly request the full registry.
+        cmd = [CUA, "mcp", "--legacy-mcp"]
         if SOCKET:
             cmd += ["--socket", SOCKET]
         self.proc = subprocess.Popen(
@@ -316,7 +421,7 @@ class _DriverSession:
         )
         self._id = 0
         self.request("initialize", {
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": PROTOCOL_FALLBACK,
             "capabilities": {},
             "clientInfo": {"name": "computer-use-mini", "version": "0.2.0"},
         })
@@ -369,6 +474,35 @@ def _session() -> "_DriverSession":
     return _DRIVER
 
 
+def _has_driver_error(value) -> bool:
+    return fast_tools.reply_has_error(value)
+
+
+def _driver_error_message(value, fallback: str = "Driver error") -> str:
+    """Extract an error message from any supported driver envelope shape."""
+    if not isinstance(value, dict):
+        return fallback
+    for key in ("refusal", "error"):
+        if key not in value or value[key] is None:
+            continue
+        item = value[key]
+        if isinstance(item, dict):
+            message = item.get("message") or item.get("error") or item.get("code")
+        else:
+            message = item
+        if message:
+            return str(message)
+    for key in ("structuredContent", "result"):
+        nested = value.get(key)
+        if isinstance(nested, dict) and _has_driver_error(nested):
+            message = _driver_error_message(nested, "")
+            if message:
+                return message
+    if value.get("text"):
+        return str(value["text"])
+    return fallback
+
+
 def cua_call(driver_tool: str, args: dict) -> dict:
     """Llama una tool del driver dentro de una sesión MCP persistente.
 
@@ -377,18 +511,34 @@ def cua_call(driver_tool: str, args: dict) -> dict:
     vivo permite snapshot -> click sobre la misma sesión.
     """
     res = _session().request("tools/call", {"name": driver_tool, "arguments": args})
-    if "error" in res:
-        raise RuntimeError((res["error"] or {}).get("message", "driver error"))
-    result = res.get("result") or {}
-    out = dict(result.get("structuredContent") or {})
+    if not isinstance(res, dict):
+        raise RuntimeError("driver returned invalid MCP response")
+    if any(key in res and res[key] is not None for key in ("error", "refusal")):
+        raise RuntimeError(_driver_error_message(res, "driver error"))
+    result = res.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError("driver returned invalid MCP result")
+    structured = result.get("structuredContent")
+    if structured is not None and not isinstance(structured, dict):
+        raise RuntimeError("driver returned invalid structuredContent")
+    out = dict(structured or {})
+    for key in ("error", "refusal"):
+        if key in result and result[key] is not None:
+            out[key] = result[key]
     for block in result.get("content") or []:
+        if not isinstance(block, dict):
+            continue
         if block.get("type") == "image" and block.get("data"):
             out["screenshot_png_b64"] = block["data"]
             out.setdefault("screenshot_mime_type", block.get("mimeType", "image/png"))
     if not out:
-        out = {"text": "".join(b.get("text", "") for b in result.get("content") or [])}
-    if result.get("isError"):
+        out = {"text": "".join(
+            b.get("text", "") for b in result.get("content") or []
+            if isinstance(b, dict))}
+    if _has_driver_error(result) or _has_driver_error(out):
         out["isError"] = True
+    if _has_driver_error(out) and not out.get("text"):
+        out["text"] = _driver_error_message(out, "driver error")
     return out
 
 
@@ -410,12 +560,371 @@ def resolve_pid(window_id: int) -> int | None:
     return None
 
 
+def normalize_label(value: str) -> str:
+    """Collapse whitespace before comparing labels."""
+    return " ".join(str(value or "").split())
+
+
+def _label_equal(left: str, right: str, case_sensitive: bool) -> bool:
+    left, right = normalize_label(left), normalize_label(right)
+    if not case_sensitive:
+        left, right = left.casefold(), right.casefold()
+    return bool(left) and left == right
+
+
+_AX_METADATA_KEYS = {"id", "help", "actions", "enabled", "custom_actions"}
+
+
+def _accessibility_label_prefix(body: str) -> str:
+    """Keep the visible-label portion and exclude serialized AX metadata."""
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char == "\\":
+            escaped = True
+            index += 1
+            continue
+        if char in ('"', "“", "”"):
+            if quote is None:
+                quote = char
+            elif quote == char or (quote == "“" and char == "”"):
+                quote = None
+            index += 1
+            continue
+        if quote is None:
+            if char == "[":
+                bracket = re.match(r"\[([A-Za-z_][A-Za-z0-9_-]*)\b", body[index:])
+                if bracket and (re.match(r"\[[A-Za-z_][A-Za-z0-9_-]*\s*=", body[index:])
+                                or bracket.group(1) in _AX_METADATA_KEYS):
+                    return body[:index].strip()
+            if char.isspace():
+                cursor = index
+                while cursor < len(body) and body[cursor].isspace():
+                    cursor += 1
+                rest = body[cursor:]
+                if re.match(r"[A-Za-z_][A-Za-z0-9_-]*\s*=", rest):
+                    return body[:index].strip()
+                key = re.match(r"([A-Za-z_][A-Za-z0-9_-]*)\b", rest)
+                if key and key.group(1) in _AX_METADATA_KEYS:
+                    return body[:index].strip()
+        index += 1
+    return body.strip()
+
+
+def _first_quoted_label(text: str):
+    """Return one complete quoted label, honoring backslash escapes."""
+    quote = None
+    escaped = False
+    current = []
+    for char in text:
+        if quote is None:
+            if char in ('"', '“'):
+                quote = char
+                current = []
+                escaped = False
+            continue
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if ((quote == '"' and char == '"')
+                or (quote == '“' and char == '”')):
+            label = "".join(current).strip()
+            return label or None
+        current.append(char)
+    return None
+
+
+def accessibility_rows(tree: str, snapshot_id: str) -> list[dict]:
+    """Extract only numbered accessibility rows that can form valid element tokens."""
+    if not SNAPSHOT_RE.fullmatch(str(snapshot_id or "")):
+        return []
+    rows = []
+    for line in (tree or "").splitlines():
+        match = re.match(r"^\s*(?:-\s+)?\[(\d+)\]\s*(.*?)\s*$", line)
+        if not match:
+            continue
+        index, body = int(match.group(1)), match.group(2)
+        token = f"{snapshot_id}:{index}"
+        if not TOKEN_RE.fullmatch(token):
+            continue
+        prefix = _accessibility_label_prefix(body)
+        role = re.match(r"^AX[A-Za-z0-9]+\b", prefix)
+        if not role:
+            continue
+        label_text = prefix[role.end():].strip()
+        label_text = re.sub(r"^(?:=|:|-)\s*", "", label_text).strip()
+        labels = []
+        label = (_first_quoted_label(label_text)
+                 if label_text.startswith(('"', '“')) else None)
+        if label and normalize_label(label):
+            labels.append(normalize_label(label))
+        # Bare labels are accepted only when they contain no serialized
+        # metadata, quotes, or role-like punctuation.
+        if (not labels and normalize_label(label_text)
+                and not re.search(r"[\[\]=()\"“”]", label_text)):
+            labels.append(normalize_label(label_text))
+        rows.append({"token": token, "labels": list(dict.fromkeys(labels))})
+    return rows
+
+
+def exact_accessibility_matches(tree: str, snapshot_id: str, target: str,
+                                case_sensitive: bool = False) -> list[dict]:
+    """Find exact accessible labels, returning each matching element once."""
+    target = normalize_label(target)
+    if not target:
+        return []
+    return [row for row in accessibility_rows(tree, snapshot_id)
+            if any(_label_equal(label, target, case_sensitive) for label in row["labels"])]
+
+
+def exact_ocr_matches(items: list[dict], target: str,
+                      case_sensitive: bool = False) -> list[dict]:
+    target = normalize_label(target)
+    if not target:
+        return []
+    return [item for item in (items or [])
+            if _label_equal(str(item.get("text", "")), target, case_sensitive)]
+
+
+def ocr_box_center(box: dict, width: int, height: int) -> tuple[int, int] | None:
+    """Convert a Vision normalized bottom-left box to screenshot pixel coordinates."""
+    try:
+        x0, y0 = float(box["x"]), float(box["y"])
+        bw, bh = float(box["width"]), float(box["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (width <= 0 or height <= 0 or bw <= 0 or bh <= 0 or
+            x0 < 0 or y0 < 0 or x0 + bw > 1 or y0 + bh > 1):
+        return None
+    return round((x0 + bw / 2) * width), round((1 - (y0 + bh / 2)) * height)
+
+
+def _vision_binary() -> str | None:
+    """Build the bundled macOS Vision helper once in the private cache directory."""
+    if sys.platform != "darwin":
+        return None
+    swiftc = shutil.which("swiftc")
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vision_ocr.swift")
+    if not swiftc or not os.path.isfile(helper):
+        return None
+    cache_dir = os.path.join(DEFAULT_CACHE, "cu-mini")
+    try:
+        os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+        os.chmod(cache_dir, 0o700)
+        binary = os.path.join(cache_dir, "vision-ocr")
+        if (not os.path.isfile(binary) or
+                os.path.getmtime(helper) > os.path.getmtime(binary)):
+            fd, temporary = tempfile.mkstemp(prefix=".vision-ocr-build-", dir=cache_dir)
+            os.close(fd)
+            os.unlink(temporary)
+            try:
+                compiled = subprocess.run([swiftc, "-O", helper, "-o", temporary],
+                                          capture_output=True, text=True, timeout=180)
+                if compiled.returncode != 0 or not os.path.isfile(temporary):
+                    return None
+                os.chmod(temporary, 0o700)
+                os.replace(temporary, binary)
+            finally:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+        return binary
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def local_vision_ocr(image_b64: str, target: str,
+                     case_sensitive: bool = False) -> list[dict] | None:
+    """Recognize only exact target labels with Apple Vision; None means unavailable."""
+    binary = _vision_binary()
+    if not binary or not image_b64:
+        return None
+    temporary = None
+    try:
+        image = base64.b64decode(image_b64, validate=True)
+        if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+            return None
+        cache_dir = os.path.join(DEFAULT_CACHE, "cu-mini")
+        fd, temporary = tempfile.mkstemp(prefix=".cu-ocr-", suffix=".png", dir=cache_dir)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(image)
+        request = json.dumps({"text": normalize_label(target),
+                              "case_sensitive": bool(case_sensitive)})
+        result = subprocess.run([binary, temporary], input=request, capture_output=True,
+                                text=True, timeout=60)
+        if result.returncode != 0:
+            return None
+        parsed = json.loads(result.stdout)
+        if not isinstance(parsed, list):
+            return None
+        return exact_ocr_matches(parsed, target, case_sensitive)
+    except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
+        return None
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def _click_text_reply(payload: dict, is_error: bool = False) -> dict:
+    text = json.dumps(payload, ensure_ascii=False)
+    result = {"content": [{"type": "text", "text": text}],
+              "structuredContent": payload}
+    if is_error:
+        result["isError"] = True
+    return result
+
+
+def _click_text_read_error(result, fallback: str):
+    """Convert driver read failures/refusals before trusting partial data."""
+    if not isinstance(result, dict):
+        return _click_text_reply({"status": "error", "message": fallback}, True)
+    if not _has_driver_error(result):
+        return None
+    message = _driver_error_message(result, fallback)
+    return _click_text_reply({"status": "error", "message": message}, True)
+
+
+def _click_reply_succeeded(reply) -> bool:
+    return fast_tools.click_confirmed(reply)
+
+
+def _click_text_click_error(reply) -> dict:
+    if not isinstance(reply, dict):
+        return _click_text_reply({"status": "error",
+                                  "message": "el driver no confirmó el clic"}, True)
+    if _has_driver_error(reply):
+        message = _driver_error_message(reply, "")
+        if not message:
+            for block in reply.get("content") or []:
+                if (isinstance(block, dict) and block.get("type") == "text"
+                        and block.get("text")):
+                    message = block["text"]
+                    break
+        return _click_text_reply({"status": "error",
+                                  "message": message or "el driver rechazó el clic"}, True)
+    return _click_text_reply({"status": "error",
+                              "message": "el driver no confirmó el clic"}, True)
+
+
+def _click_text(args: dict) -> dict:
+    """Resolve an exact visible label and click only a single fresh target."""
+    args = args or {}
+    target = normalize_label(args.get("text", ""))
+    if not target or args.get("window_id") is None:
+        return _click_text_reply({"status": "error",
+                                  "message": "click_text requiere window_id y text"}, True)
+    try:
+        window_id = int(args["window_id"])
+    except (TypeError, ValueError):
+        return _click_text_reply({"status": "error", "message": "window_id debe ser entero"}, True)
+    case_sensitive = bool(args.get("case_sensitive", False))
+    pid = resolve_pid(window_id)
+    if pid is None:
+        return _click_text_reply({"status": "error", "message": "ventana no encontrada"}, True)
+
+    try:
+        state = cua_call("get_window_state", {"pid": pid, "window_id": window_id,
+                                               "include_screenshot": False,
+                                               "tree_format": "markdown"})
+    except Exception:  # noqa: BLE001
+        return _click_text_reply({"status": "error", "message": "no se pudo leer accesibilidad"}, True)
+    read_error = _click_text_read_error(state, "no se pudo leer accesibilidad")
+    if read_error:
+        return read_error
+    if state.get("truncated"):
+        return _click_text_reply({"status": "error",
+                                  "message": "árbol truncado; no se puede garantir un destino único"}, True)
+    snapshot_id = str(state.get("snapshot_id") or "")
+    matches = exact_accessibility_matches(state.get("tree_markdown", ""),
+                                          snapshot_id, target, case_sensitive)
+    if len(matches) > 1:
+        return _click_text_reply({"status": "ambiguous", "source": "accessibility",
+                                  "text": target,
+                                  "candidates": [{"element": row["token"]} for row in matches[:8]]}, True)
+    if len(matches) == 1:
+        clicked = call_tool("click", {"window_id": window_id,
+                                      "element": matches[0]["token"]})
+        if not _click_reply_succeeded(clicked):
+            return _click_text_click_error(clicked)
+        return _click_text_reply({"status": "clicked", "source": "accessibility",
+                                  "text": target, "element": matches[0]["token"]})
+
+    if sys.platform != "darwin":
+        return _click_text_reply({"status": "not_found", "source": "accessibility",
+                                  "text": target,
+                                  "message": "OCR local solo esta disponible en macOS"}, True)
+
+    try:
+        fresh = cua_call("get_window_state", {"pid": pid, "window_id": window_id,
+                                               "include_screenshot": True,
+                                               "tree_format": "markdown"})
+    except Exception:  # noqa: BLE001
+        return _click_text_reply({"status": "error", "message": "no se pudo capturar la ventana"}, True)
+    read_error = _click_text_read_error(fresh, "no se pudo capturar la ventana")
+    if read_error:
+        return read_error
+    if fresh.get("truncated"):
+        return _click_text_reply({"status": "error",
+                                  "message": "árbol truncado; no se puede garantir un OCR único"}, True)
+    capture_id = fresh.get("capture_id")
+    image = fresh.get("screenshot_png_b64")
+    if not capture_id or not image:
+        return _click_text_reply({"status": "error",
+                                  "message": "la captura no incluye capture_id o imagen"}, True)
+    items = local_vision_ocr(image, target, case_sensitive)
+    if items is None:
+        return _click_text_reply({"status": "ocr_unavailable",
+                                  "text": target,
+                                  "message": "Apple Vision no esta disponible o fallo"}, True)
+    matches = exact_ocr_matches(items, target, case_sensitive)
+    if len(matches) > 1:
+        return _click_text_reply({"status": "ambiguous", "source": "vision",
+                                  "text": target,
+                                  "candidates": [{"box": item.get("box")} for item in matches[:8]]}, True)
+    if not matches:
+        return _click_text_reply({"status": "not_found", "source": "vision", "text": target}, True)
+
+    item = matches[0]
+    box = item.get("box") or {}
+    width = int(fresh.get("screenshot_width") or 0)
+    height = int(fresh.get("screenshot_height") or 0)
+    point = ocr_box_center(box, width, height)
+    if point is None:
+        return _click_text_reply({"status": "error", "message": "Vision devolvio una caja fuera de pantalla"}, True)
+    x, y = point
+    clicked = call_tool("click", {"window_id": window_id, "x": x, "y": y,
+                                   "capture_id": capture_id})
+    if not _click_reply_succeeded(clicked):
+        return _click_text_click_error(clicked)
+    return _click_text_reply({"status": "clicked", "source": "vision", "text": target,
+                              "box": box, "capture_id": capture_id})
+
+
 def as_content(public: str, result: dict) -> dict:
     """Convierte la respuesta del driver en bloques MCP."""
-    if isinstance(result.get("refusal"), dict):
-        msg = result["refusal"].get("message") or "refused"
-        return {"content": [{"type": "text", "text": f"ERROR: {msg}"}], "isError": True}
+    if not isinstance(result, dict):
+        message = "invalid driver result"
+        return {"content": [{"type": "text", "text": f"ERROR: {message}"}],
+                "structuredContent": {"error": message}, "isError": True}
 
+    if _has_driver_error(result):
+        message = _driver_error_message(result)
+        return {"content": [{"type": "text", "text": f"ERROR: {message}"}],
+                "structuredContent": {"error": message}, "isError": True}
     blocks: list[dict] = []
     rows: list[dict] = []
     tree = result.get("tree_markdown")
@@ -469,7 +978,7 @@ def as_content(public: str, result: dict) -> dict:
         structured["windows"] = rows
     elif tree:
         structured["tree"] = tree[:20000]
-        structured["truncated"] = bool(result.get("truncated"))
+        structured["truncated"] = bool(result.get("truncated") or len(tree) > 20000)
     else:
         structured["result"] = {k: v for k, v in result.items()
                                 if k != "screenshot_png_b64" and
@@ -549,6 +1058,14 @@ def smooth_scroll(pid, dy, dx=0, steps=14, ms=12):
 
 
 def call_tool(name: str, args: dict) -> dict:
+    if name in fast_tools.FAST_NAMES:
+        return fast_tools.dispatch(name, args, call_tool, TOOLS)
+    if name == "click_text":
+        return _click_text(args or {})
+
+    if name == "guide":
+        return _guide(args or {})
+
     if name == "displays":
         rows = [{"display": s["index"] + 1, "main": bool(s.get("main")),
                  "x": s["x"], "y": s["y"], "w": s["w"], "h": s["h"], "scale": s["scale"]}
@@ -727,7 +1244,7 @@ def call_tool(name: str, args: dict) -> dict:
                     "isError": True}
         payload["pid"] = pid
 
-    # El driver 0.52 espera `element_token`; la API pública usa `element`.
+    # CuaDriver 0.88+ espera `element_token`; la API pública usa `element`.
     if payload.get("element"):
         payload["element_token"] = payload.pop("element")
 
@@ -745,11 +1262,14 @@ def handle(msg: dict) -> dict | None:
         return None  # notificacion
     if method == "initialize":
         params = msg.get("params") or {}
+        requested = params.get("protocolVersion")
+        protocol = (requested if requested in {"2024-11-05", PROTOCOL_FALLBACK}
+                    else PROTOCOL_FALLBACK)
         return {
             "jsonrpc": "2.0",
             "id": mid,
             "result": {
-                "protocolVersion": params.get("protocolVersion") or PROTOCOL_FALLBACK,
+                "protocolVersion": protocol,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": SERVER_INFO,
             },
